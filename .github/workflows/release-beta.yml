@@ -348,21 +348,25 @@ jobs:
             echo "- **Merge method:** Create a merge commit (never squash)"
           } >> "$GITHUB_STEP_SUMMARY"
 
-          # 6. Non-destructively cross-link any older open promote/v*-beta.* PRs targeting main
+          # 6. Non-destructively cross-link any older open same-repo promote/v*-beta.* PRs targeting main
           if [[ "$NEW_PR_NUM" =~ ^[0-9]+$ ]]; then
-            OLDER_PRS="$(gh api --paginate "repos/${REPO_FULL}/pulls?state=open&base=main&per_page=100" \
-              | jq -r --argjson cur "$NEW_PR_NUM" '
+            if OLDER_PRS="$(gh api --paginate "repos/${REPO_FULL}/pulls?state=open&base=main&per_page=100" \
+              | jq -r --argjson cur "$NEW_PR_NUM" --arg repo "$REPO_FULL" '
                   .[]
                   | select(
                       .number != $cur
-                      and (.head.ref | test("^promote/v[0-9]+\\.[0-9]+\\.[0-9]+-beta\\.[0-9]+$"))
+                      and ((.head.repo.full_name // "") == $repo)
+                      and ((.head.ref // "") | test("^promote/v[0-9]+\\.[0-9]+\\.[0-9]+-beta\\.[0-9]+$"))
                     )
                   | .number
-                ')"
-            while IFS= read -r old_pr; do
-              [[ -n "$old_pr" ]] || continue
-              gh api -X POST "repos/${REPO_FULL}/issues/${old_pr}/comments" \
-                -f "body=A newer verified beta release tag promotion PR has been opened: #${NEW_PR_NUM} (\`${TAG_NAME}\`, ${NEW_PR_URL}). This PR remains open so maintainers can decide which beta release tag to promote to \`main\`." \
-                >/dev/null || echo "::warning::Failed to post cross-link comment on older promotion PR #${old_pr}."
-            done <<< "$OLDER_PRS"
+                ')"; then
+              while IFS= read -r old_pr; do
+                [[ -n "$old_pr" ]] || continue
+                gh api -X POST "repos/${REPO_FULL}/issues/${old_pr}/comments" \
+                  -f "body=A newer verified beta release tag promotion PR has been opened: #${NEW_PR_NUM} (\`${TAG_NAME}\`, ${NEW_PR_URL}). This PR remains open so maintainers can decide which beta release tag to promote to \`main\`." \
+                  >/dev/null || echo "::warning::Failed to post cross-link comment on older promotion PR #${old_pr}."
+              done <<< "$OLDER_PRS"
+            else
+              echo "::warning::Failed to list older open promotion PRs for cross-linking."
+            fi
           fi

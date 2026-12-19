@@ -48,7 +48,7 @@ Because `main` is the repository default branch while epic integration targets `
 2. Merging the beta release PR into `devel` tags and publishes `vX.Y.Z-beta.N`. The isolated `promote-beta-to-main` job verifies the tag and published prerelease, creates immutable branch `promote/vX.Y.Z-beta.N` at the exact tag commit SHA, and opens `chore(main): promote vX.Y.Z-beta.N to main` targeting `main` (same-repo `devel` -> `main` remains supported as an emergency fallback).
 3. Review and merge `promote/vX.Y.Z-beta.N` -> `main` using **Create a merge commit** ONLY (NEVER squash or rebase, so Conventional Commits and shared Git ancestry are preserved for `release-production.yml`).
 4. Wait for `Release Production (main)` to open and merge the stable production release PR (`vX.Y.Z`, updating `package.json`, `package-lock.json`, `.release-please-manifest.json`, and `CHANGELOG.md`).
-5. Immediately back-merge `main` into `devel` using a **Merge Commit** (NEVER squash) and sync `.release-please-manifest-beta.json` to the released stable version (using `scripts/sync_upstream.sh --post-release-sync`).
+5. Immediately back-merge `main` into `devel` using a **Merge Commit** (NEVER squash) and sync `.release-please-manifest-beta.json` to the released stable version (using the `/github-dot-github` skill's `scripts/sync_upstream.sh --post-release-sync` if using that skill).
 
 ## Workflow & Security Requirements
 
