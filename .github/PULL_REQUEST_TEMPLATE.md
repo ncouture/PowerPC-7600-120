@@ -4,8 +4,11 @@
 
 ## Target Branch & Release Track
 
-- [ ] Targets **`devel`** (standard feature, bugfix, or chore PR)
-- [ ] Targets **`main`** (ONLY permitted for promotion PRs from `devel` using a **Merge Commit**, or bot-authored `release-please--branches--main` PRs)
+> [!NOTE]
+> **`main` is the repository default branch.** For all feature, bugfix, epic, and chore PRs, explicitly change the base branch from `main` to **`devel`** before submitting, and merge using **Squash** or **Merge Commit** (never rebase) to preserve commit signatures.
+
+- [ ] Targets **`devel`** (standard feature, bugfix, epic, or chore PR)
+- [ ] Targets **`main`** (ONLY permitted for verified beta tag promotion PRs `promote/vX.Y.Z-beta.N` using a **Merge Commit**, same-repo `devel` emergency fallback promotions using a **Merge Commit**, or bot-authored `release-please--branches--main` PRs)
 
 ## Conventional Commit & Versioning Impact
 
