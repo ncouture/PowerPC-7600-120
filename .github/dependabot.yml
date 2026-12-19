@@ -1,0 +1,35 @@
+# Dependabot version updates for ncouture/PowerPC-7600-120
+# Targets `devel` (integration branch) to comply with `enforce-main-source-branch`.
+# Review all action-bump diffs carefully — do NOT blindly auto-merge GitHub Actions updates.
+
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    target-branch: "devel"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "ci"
+      include: "scope"
+    reviewers:
+      - "ncouture"
+    labels:
+      - "dependencies"
+      - "github-actions"
+
+  - package-ecosystem: "npm"
+    directory: "/"
+    target-branch: "devel"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "build"
+      include: "scope"
+    reviewers:
+      - "ncouture"
+    labels:
+      - "dependencies"
+      - "npm"
