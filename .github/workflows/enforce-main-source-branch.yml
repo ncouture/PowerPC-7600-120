@@ -11,16 +11,20 @@ jobs:
   enforce-main-source-branch:
     name: enforce-main-source-branch
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Verify pull request targets main from an authorized same-repo branch
-        # Zero repository checkout: inspects pull request metadata purely via step env.
+        # Zero repository checkout: inspects pull request and tag metadata purely via step env and GitHub API.
         env:
           BASE_REF: ${{ github.base_ref }}
           HEAD_REF: ${{ github.head_ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           BASE_REPO: ${{ github.repository }}
           PR_USER_TYPE: ${{ github.event.pull_request.user.type }}
           PR_USER_LOGIN: ${{ github.event.pull_request.user.login }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
 
@@ -29,6 +33,7 @@ jobs:
           echo "  HEAD_REPO=${HEAD_REPO}"
           echo "  BASE_REF=${BASE_REF}"
           echo "  HEAD_REF=${HEAD_REF}"
+          echo "  HEAD_SHA=${HEAD_SHA}"
           echo "  PR_USER_TYPE=${PR_USER_TYPE}"
           echo "  PR_USER_LOGIN=${PR_USER_LOGIN}"
 
@@ -42,12 +47,56 @@ jobs:
             exit 1
           fi
 
+          # 1. Verified beta release tag promotion branch (promote/vX.Y.Z-beta.N)
+          if [[ "$HEAD_REF" =~ ^promote/(v[0-9]+\.[0-9]+\.[0-9]+-beta\.[0-9]+)$ ]]; then
+            TAG_NAME="${BASH_REMATCH[1]}"
+            echo "Verifying beta release tag promotion branch '${HEAD_REF}' against tag '${TAG_NAME}'..."
+
+            if [[ ! "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::Invalid pull request head SHA '${HEAD_SHA}'."
+              exit 1
+            fi
+
+            if ! gh api "repos/${BASE_REPO}/git/ref/tags/${TAG_NAME}" >/dev/null 2>&1; then
+              echo "::error::Promotion branch '${HEAD_REF}' rejected: tag ref 'refs/tags/${TAG_NAME}' does not exist."
+              exit 1
+            fi
+
+            if ! RELEASE_JSON="$(gh api "repos/${BASE_REPO}/releases/tags/${TAG_NAME}" 2>/dev/null)"; then
+              echo "::error::Promotion branch '${HEAD_REF}' rejected: GitHub release for tag '${TAG_NAME}' does not exist."
+              exit 1
+            fi
+
+            if ! jq -e '.prerelease == true and .draft == false' <<<"$RELEASE_JSON" >/dev/null; then
+              echo "::error::Promotion branch '${HEAD_REF}' rejected: release '${TAG_NAME}' must be a published (non-draft) prerelease."
+              exit 1
+            fi
+
+            TAG_COMMIT_SHA="$(gh api "repos/${BASE_REPO}/commits/${TAG_NAME}" --jq '.sha')"
+            if [[ ! "$TAG_COMMIT_SHA" =~ ^[0-9a-f]{40}$ || "$TAG_COMMIT_SHA" != "$HEAD_SHA" ]]; then
+              echo "::error::Promotion branch '${HEAD_REF}' rejected: PR head SHA '${HEAD_SHA}' does not match dereferenced tag '${TAG_NAME}' commit SHA '${TAG_COMMIT_SHA}'."
+              exit 1
+            fi
+
+            COMPARE_JSON="$(gh api "repos/${BASE_REPO}/compare/devel...${TAG_COMMIT_SHA}")"
+            if ! jq -e '.ahead_by == 0 and (.status == "identical" or .status == "behind")' <<<"$COMPARE_JSON" >/dev/null; then
+              COMPARE_STATUS="$(jq -r '.status // "unknown"' <<<"$COMPARE_JSON")"
+              COMPARE_AHEAD="$(jq -r '.ahead_by // "unknown"' <<<"$COMPARE_JSON")"
+              echo "::error::Promotion branch '${HEAD_REF}' rejected: tag '${TAG_NAME}' (${TAG_COMMIT_SHA}) is not an ancestor of 'devel' (status='${COMPARE_STATUS}', ahead_by='${COMPARE_AHEAD}')."
+              exit 1
+            fi
+
+            echo "PASS: Verified beta release tag promotion PR ('${HEAD_REF}' -> 'main', tag='${TAG_NAME}', sha='${TAG_COMMIT_SHA}', user_type='${PR_USER_TYPE}') is authorized."
+            exit 0
+          fi
+
+          # 2. Same-repository devel -> main promotion fallback
           if [[ "$HEAD_REF" == "devel" ]]; then
             echo "PASS: Promotion pull request from same-repository 'devel' into 'main' is authorized."
             exit 0
           fi
 
-          # Allow automated release-please PRs targeting main ONLY when authored by a Bot
+          # 3. Automated release-please PRs targeting main ONLY when authored by a Bot
           # (e.g., GitHub App bot or github-actions[bot]); arbitrary human branches—even if
           # named release-please--branches--main—have PR_USER_TYPE=User and are rejected.
           if [[ "$HEAD_REF" == "release-please--branches--main" && "$PR_USER_TYPE" == "Bot" ]]; then
@@ -55,5 +104,5 @@ jobs:
             exit 0
           fi
 
-          echo "::error::Pull requests into 'main' MUST originate from same-repository 'devel' (or bot-authored 'release-please--branches--main'). Found head='${HEAD_REF}', user_type='${PR_USER_TYPE}'."
+          echo "::error::Pull requests into 'main' MUST originate from a verified 'promote/vX.Y.Z-beta.N' tag branch, same-repository 'devel', or bot-authored 'release-please--branches--main'. Found head='${HEAD_REF}', user_type='${PR_USER_TYPE}'."
           exit 1

@@ -46,6 +46,8 @@ jobs:
       tag_name: ${{ steps.release.outputs.tag_name }}
       version: ${{ steps.release.outputs.version }}
       sha: ${{ steps.release.outputs.sha }}
+      html_url: ${{ steps.release.outputs.html_url }}
+      pr_number: ${{ steps.release.outputs.prNumber }}
     steps:
       - name: Mint short-lived GitHub App token (optional)
         id: app-token
@@ -136,3 +138,235 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # ratchet:actions/attest-build-provenance@v4.2.2
         with:
           subject-path: '${{ runner.temp }}/release-artifacts/*'
+
+  promote-beta-to-main:
+    name: Promote Beta Release Tag to Main
+    needs: [release-please]
+    if: >-
+      (
+        needs.release-please.outputs.release_created == 'true' ||
+        needs.release-please.outputs.releases_created == 'true'
+      ) &&
+      contains(needs.release-please.outputs.tag_name, '-beta.')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      # Evaluates server-side to literal 'true' or 'false'; secret value is never exposed to job env.
+      HAS_RELEASE_PLEASE_APP_KEY: ${{ secrets.RELEASE_PLEASE_APP_PRIVATE_KEY != '' }}
+    steps:
+      - name: Mint short-lived GitHub App token (optional)
+        id: app-token
+        if: >-
+          (vars.RELEASE_PLEASE_APP_CLIENT_ID != '' || vars.RELEASE_PLEASE_APP_ID != '') &&
+          env.HAS_RELEASE_PLEASE_APP_KEY == 'true'
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # ratchet:actions/create-github-app-token@v3.5.0
+        with:
+          client-id: ${{ vars.RELEASE_PLEASE_APP_CLIENT_ID || vars.RELEASE_PLEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_PLEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Create immutable beta promotion branch and pull request to main
+        # Zero repository checkout: operates purely via verified GitHub API metadata.
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          USING_APP_TOKEN: ${{ steps.app-token.outputs.token != '' }}
+          REPO_FULL: ${{ github.repository }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          TAG_NAME: ${{ needs.release-please.outputs.tag_name }}
+          RELEASE_SHA: ${{ needs.release-please.outputs.sha }}
+          RELEASE_URL: ${{ needs.release-please.outputs.html_url }}
+          BETA_PR_NUMBER: ${{ needs.release-please.outputs.pr_number }}
+        run: |
+          set -euo pipefail
+
+          # 1. Strict tag format validation
+          if [[ ! "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-beta\.[0-9]+$ ]]; then
+            echo "::error::Invalid beta release tag '${TAG_NAME}'. Expected format: vX.Y.Z-beta.N."
+            exit 1
+          fi
+
+          # 2. Verify real tag ref, dereferenced commit SHA, and published prerelease
+          if ! gh api "repos/${REPO_FULL}/git/ref/tags/${TAG_NAME}" >/dev/null; then
+            echo "::error::Tag ref 'refs/tags/${TAG_NAME}' does not exist."
+            exit 1
+          fi
+
+          TAG_COMMIT_SHA="$(gh api "repos/${REPO_FULL}/commits/${TAG_NAME}" --jq '.sha')"
+          if [[ ! "$TAG_COMMIT_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Could not resolve 40-char commit SHA for tag '${TAG_NAME}' (got '${TAG_COMMIT_SHA}')."
+            exit 1
+          fi
+          if [[ -n "$RELEASE_SHA" && "$TAG_COMMIT_SHA" != "$RELEASE_SHA" ]]; then
+            echo "::error::Tag '${TAG_NAME}' resolves to '${TAG_COMMIT_SHA}', which does not match release-please SHA '${RELEASE_SHA}'."
+            exit 1
+          fi
+
+          RELEASE_JSON="$(gh api "repos/${REPO_FULL}/releases/tags/${TAG_NAME}")"
+          if ! jq -e '.prerelease == true and .draft == false' <<<"$RELEASE_JSON" >/dev/null; then
+            echo "::error::Release '${TAG_NAME}' must be a published (non-draft) prerelease."
+            exit 1
+          fi
+
+          RESOLVED_RELEASE_URL="$(jq -r '.html_url // empty' <<<"$RELEASE_JSON")"
+          if [[ -z "$RESOLVED_RELEASE_URL" ]]; then
+            RESOLVED_RELEASE_URL="${RELEASE_URL:-https://github.com/${REPO_FULL}/releases/tag/${TAG_NAME}}"
+          fi
+
+          # 3. Compare tag commit against main
+          COMPARE_JSON="$(gh api "repos/${REPO_FULL}/compare/main...${TAG_COMMIT_SHA}")"
+          AHEAD_BY="$(jq -r '.ahead_by // 0' <<<"$COMPARE_JSON")"
+          BEHIND_BY="$(jq -r '.behind_by // 0' <<<"$COMPARE_JSON")"
+          COMPARE_STATUS="$(jq -r '.status // "unknown"' <<<"$COMPARE_JSON")"
+
+          if [[ "$AHEAD_BY" -eq 0 ]]; then
+            echo "Tag '${TAG_NAME}' (${TAG_COMMIT_SHA}) is already contained in 'main' (status=${COMPARE_STATUS}, ahead_by=${AHEAD_BY}); skipping promotion PR."
+            {
+              echo "### Beta Promotion Skipped (\`${TAG_NAME}\`)"
+              echo ""
+              echo "Tag \`${TAG_NAME}\` (\`${TAG_COMMIT_SHA}\`) is already included in \`main\` (\`status=${COMPARE_STATUS}\`)."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          MAIN_AHEAD_NOTE=""
+          if [[ "$BEHIND_BY" -gt 0 ]]; then
+            MAIN_AHEAD_NOTE=$(cat <<EOF_AHEAD
+
+          > [!WARNING]
+          > \`main\` is currently ahead of \`${TAG_NAME}\` by **${BEHIND_BY}** commit(s). Under \`protect-main\`'s strict required status check policy, you may need to back-merge \`main\` into \`devel\` and cut a fresh beta prerelease before merging.
+          EOF_AHEAD
+            )
+          fi
+
+          # 4. Create or force-verify immutable promotion branch promote/<tag_name>
+          PROMOTE_BRANCH="promote/${TAG_NAME}"
+          EXISTING_SHA="$(gh api "repos/${REPO_FULL}/git/ref/heads/${PROMOTE_BRANCH}" --jq '.object.sha' 2>/dev/null || true)"
+          if [[ -z "$EXISTING_SHA" ]]; then
+            echo "Creating immutable promotion branch '${PROMOTE_BRANCH}' at ${TAG_COMMIT_SHA}..."
+            gh api -X POST "repos/${REPO_FULL}/git/refs" \
+              -f "ref=refs/heads/${PROMOTE_BRANCH}" \
+              -f "sha=${TAG_COMMIT_SHA}" >/dev/null
+          elif [[ "$EXISTING_SHA" == "$TAG_COMMIT_SHA" ]]; then
+            echo "Promotion branch '${PROMOTE_BRANCH}' already points to ${TAG_COMMIT_SHA} (idempotent no-op)."
+          else
+            echo "Resetting drifted promotion branch '${PROMOTE_BRANCH}' from ${EXISTING_SHA} to ${TAG_COMMIT_SHA}..."
+            gh api -X PATCH "repos/${REPO_FULL}/git/refs/heads/${PROMOTE_BRANCH}" \
+              -f "sha=${TAG_COMMIT_SHA}" \
+              -F force=true >/dev/null
+          fi
+
+          # 5. Idempotent pull request creation targeting main
+          EXISTING_PR_JSON="$(gh api "repos/${REPO_FULL}/pulls?state=open&base=main&head=${REPO_OWNER}:${PROMOTE_BRANCH}")"
+          EXISTING_PR_NUM="$(jq -r '.[0].number // empty' <<<"$EXISTING_PR_JSON")"
+          if [[ -n "$EXISTING_PR_NUM" ]]; then
+            EXISTING_PR_URL="$(jq -r '.[0].html_url // empty' <<<"$EXISTING_PR_JSON")"
+            echo "Promotion PR already open for '${PROMOTE_BRANCH}': #${EXISTING_PR_NUM} (${EXISTING_PR_URL})."
+            {
+              echo "### Beta Promotion PR Already Open (\`${TAG_NAME}\`)"
+              echo ""
+              echo "- **Pull Request:** [#${EXISTING_PR_NUM}](${EXISTING_PR_URL})"
+              echo "- **Branch:** \`${PROMOTE_BRANCH}\` (\`${TAG_COMMIT_SHA}\`)"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          BETA_PR_LINE=""
+          if [[ -n "$BETA_PR_NUMBER" ]]; then
+            BETA_PR_LINE="- **Beta release PR:** #${BETA_PR_NUMBER}"
+          fi
+
+          PR_TITLE="chore(main): promote ${TAG_NAME} to main"
+          PR_BODY=$(cat <<EOF_BODY
+          ## Beta Release Promotion
+
+          - **Beta tag:** \`${TAG_NAME}\`
+          - **Release:** ${RESOLVED_RELEASE_URL}
+          - **Verified commit SHA:** \`${TAG_COMMIT_SHA}\`
+          - **Source branch:** \`${PROMOTE_BRANCH}\` (${AHEAD_BY} commit(s) ahead of \`main\`)
+          ${BETA_PR_LINE}
+
+          > [!IMPORTANT]
+          > **Merge using "Create a merge commit" ONLY — NEVER squash or rebase.**
+          > Squashing collapses underlying Conventional Commits into this \`chore(main):\` commit, preventing \`release-production.yml\` from computing the stable release version and breaking shared Git ancestry between \`devel\` and \`main\`.
+          ${MAIN_AHEAD_NOTE}
+
+          ## Post-Merge Checklist
+
+          1. Verify \`enforce-main-source-branch\` and \`workflow-security-audit\` are green and merge into \`main\` via **Create a merge commit**.
+          2. Wait for \`Release Production (main)\` to open and merge the stable \`vX.Y.Z\` release PR on \`main\`.
+          3. Immediately back-merge \`main\` into \`devel\` using a **Merge Commit** (never squash) and sync \`.release-please-manifest-beta.json\` to the new stable version.
+          EOF_BODY
+          )
+
+          PR_OUT_FILE="$(mktemp)"
+          PR_ERR_FILE="$(mktemp)"
+          trap 'rm -f "$PR_OUT_FILE" "$PR_ERR_FILE"' EXIT
+
+          set +e
+          gh api -X POST "repos/${REPO_FULL}/pulls" \
+            -f "title=${PR_TITLE}" \
+            -f "head=${PROMOTE_BRANCH}" \
+            -f "base=main" \
+            -f "body=${PR_BODY}" \
+            >"$PR_OUT_FILE" 2>"$PR_ERR_FILE"
+          PR_EXIT=$?
+          set -e
+
+          if [[ "$PR_EXIT" -ne 0 ]]; then
+            PR_ERR="$(cat "$PR_ERR_FILE" "$PR_OUT_FILE")"
+            if [[ "$USING_APP_TOKEN" != "true" && "$PR_ERR" == *"403"* && "$PR_ERR" == *"not permitted to create or approve pull requests"* ]]; then
+              COMPARE_URL="https://github.com/${REPO_FULL}/compare/main...${PROMOTE_BRANCH}?expand=1"
+              echo "::warning::Promotion branch '${PROMOTE_BRANCH}' is ready at ${TAG_COMMIT_SHA}, but GITHUB_TOKEN is not permitted to create pull requests while can_approve_pull_request_reviews is disabled. Open the PR manually or configure RELEASE_PLEASE_APP_CLIENT_ID and RELEASE_PLEASE_APP_PRIVATE_KEY."
+              {
+                echo "### Manual Beta Promotion PR Required (\`${TAG_NAME}\`)"
+                echo ""
+                echo "Immutable branch \`${PROMOTE_BRANCH}\` is ready at \`${TAG_COMMIT_SHA}\`, but \`GITHUB_TOKEN\` cannot open pull requests when \`can_approve_pull_request_reviews\` is disabled."
+                echo ""
+                echo "- **1-click compare URL:** ${COMPARE_URL}"
+                echo "- **CLI command:** \`gh pr create --repo ${REPO_FULL} --base main --head ${PROMOTE_BRANCH} --title \"${PR_TITLE}\"\`"
+                echo "- **Permanent fix:** Configure a least-privilege GitHub App (\`Contents: Read and write\`, \`Pull requests: Read and write\`) via repository variable \`RELEASE_PLEASE_APP_CLIENT_ID\` and secret \`RELEASE_PLEASE_APP_PRIVATE_KEY\`."
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "$PR_ERR" >&2
+            echo "::error::Failed to create promotion pull request for '${PROMOTE_BRANCH}' (exit=${PR_EXIT})."
+            exit 1
+          fi
+
+          NEW_PR_NUM="$(jq -r '.number // empty' "$PR_OUT_FILE")"
+          NEW_PR_URL="$(jq -r '.html_url // empty' "$PR_OUT_FILE")"
+          echo "Created promotion PR #${NEW_PR_NUM}: ${NEW_PR_URL}"
+
+          {
+            echo "### Beta Promotion PR Opened (\`${TAG_NAME}\`)"
+            echo ""
+            echo "- **Pull Request:** [#${NEW_PR_NUM}](${NEW_PR_URL})"
+            echo "- **Branch:** \`${PROMOTE_BRANCH}\` (\`${TAG_COMMIT_SHA}\`)"
+            echo "- **Merge method:** Create a merge commit (never squash)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # 6. Non-destructively cross-link any older open same-repo promote/v*-beta.* PRs targeting main
+          if [[ "$NEW_PR_NUM" =~ ^[0-9]+$ ]]; then
+            if OLDER_PRS="$(gh api --paginate "repos/${REPO_FULL}/pulls?state=open&base=main&per_page=100" \
+              | jq -r --argjson cur "$NEW_PR_NUM" --arg repo "$REPO_FULL" '
+                  .[]
+                  | select(
+                      .number != $cur
+                      and ((.head.repo.full_name // "") == $repo)
+                      and ((.head.ref // "") | test("^promote/v[0-9]+\\.[0-9]+\\.[0-9]+-beta\\.[0-9]+$"))
+                    )
+                  | .number
+                ')"; then
+              while IFS= read -r old_pr; do
+                [[ -n "$old_pr" ]] || continue
+                gh api -X POST "repos/${REPO_FULL}/issues/${old_pr}/comments" \
+                  -f "body=A newer verified beta release tag promotion PR has been opened: #${NEW_PR_NUM} (\`${TAG_NAME}\`, ${NEW_PR_URL}). This PR remains open so maintainers can decide which beta release tag to promote to \`main\`." \
+                  >/dev/null || echo "::warning::Failed to post cross-link comment on older promotion PR #${old_pr}."
+              done <<< "$OLDER_PRS"
+            else
+              echo "::warning::Failed to list older open promotion PRs for cross-linking."
+            fi
+          fi

@@ -6,8 +6,8 @@ Only the latest stable release on `main` (and active prerelease builds on `devel
 
 | Track / Branch | Version Line | Supported |
 |---|---|---|
-| Production (`main`) | Latest stable (`vX.Y.Z`) | Yes |
-| Beta (`devel`) | Latest prerelease (`vX.Y.Z-beta.N`) | Best-effort (pre-release) |
+| Production (`main`, default branch) | Latest stable (`vX.Y.Z`) | Yes |
+| Integration & Beta (`devel`) | Latest prerelease (`vX.Y.Z-beta.N`) | Best-effort (pre-release) |
 | Older tags | `< latest` | No — please upgrade |
 
 ## Reporting a Vulnerability
@@ -85,7 +85,7 @@ slsa-verifier source --official --level 3 --expected-branch refs/heads/main sour
 - **History & Tag Immutability (Source L2 controls):** Protected `main` and `devel` branch rulesets block force pushes (`non_fast_forward`) and branch deletion (`deletion`); release tags (`refs/tags/v*`) are protected against deletion and mutation.
 - **Identity & Attribution (Source L2 controls):** GitHub identity access controls with optional cryptographic commit signing (`required_signatures`).
 - **Continuous Technical Controls (Source L3 controls):** Required status checks pinned to GitHub Actions (`integration_id: 15368`):
-  - `enforce-main-source-branch`: guarantees pull requests targeting `main` originate solely from same-repo `devel` (or bot-authored `release-please--branches--main`).
+  - `enforce-main-source-branch`: guarantees pull requests targeting `main` originate solely from a verified same-repo beta release tag promotion branch (`promote/vX.Y.Z-beta.N` matching a protected tag ref, published prerelease, exact commit SHA, and `devel` ancestry), same-repo `devel` (emergency fallback), or bot-authored `release-please--branches--main`.
   - `workflow-security-audit`: runs `ratchet lint` (100% 40-char SHA pinning) and GitHub Security Lab static checks on all workflow files.
 - **Code Owner Review (Source L4 controls):** `.github/CODEOWNERS` (`@ncouture`), `require_code_owner_review: true`, and `dismiss_stale_reviews_on_push: true`. True SLSA Source L4 two-party review is achieved when a distinct second trusted human reviewer approves the final commit without admin bypass.
 
