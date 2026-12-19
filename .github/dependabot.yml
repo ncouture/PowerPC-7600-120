@@ -1,5 +1,6 @@
 # Dependabot version updates for ncouture/PowerPC-7600-120
-# Targets `devel` (integration branch) to comply with `enforce-main-source-branch`.
+# Explicitly overrides the repository default branch (`main`) by targeting `devel`
+# (integration & beta branch) so both version and security updates comply with `enforce-main-source-branch`.
 # Review all action-bump diffs carefully — do NOT blindly auto-merge GitHub Actions updates.
 
 version: 2
